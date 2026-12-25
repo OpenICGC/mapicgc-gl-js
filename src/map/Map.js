@@ -29,6 +29,41 @@ import mapicgcConfig from "../mapicgc-config.json";
 const ORDER_LAYER_TOP = "top"; // default
 const ORDER_LAYER_LINE = "lines";
 const ORDER_LAYER_SYMBOL = "labels";
+const HTML_ESCAPE_MAP = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&#39;",
+};
+
+function escapeHtml(value) {
+  if (value === undefined || value === null) {
+    return "";
+  }
+  return String(value).replace(/[&<>"']/g, (char) => HTML_ESCAPE_MAP[char]);
+}
+
+function sanitizeImageUrl(url) {
+  if (typeof url !== "string") {
+    return null;
+  }
+  // Eliminem caràcters de control ASCII i espais als extrems abans de validar l'esquema
+  const normalized = url.replace(/[\u0000-\u001F\u007F]/g, "").trim();
+  if (!normalized) {
+    return null;
+  }
+  if (/^data:image\//i.test(normalized)) {
+    return normalized;
+  }
+  const schemeMatch = /^([a-z][a-z0-9+.-]*):/i.exec(normalized);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1].toLowerCase();
+    return scheme === "http" || scheme === "https" ? normalized : null;
+  }
+  return normalized;
+}
+
 let citiesMapboxLayer;
 let Styles, Terrains, Layers, defaultOptions;
 export default class Map {
@@ -2568,8 +2603,8 @@ export default class Map {
    * Adds feature query function to a layer.
    * @function addFeatureQuery
    * @param {string} idLayer - name of the layer
-   * @param {objetc} queryFields - optional indications for the popup
-   * @param {objetc} popupStyle - optional indications for the popup style
+   * @param {Array<string>|string} [queryFields] - optional field names for the popup, or "all"/empty to display all properties
+   * @param {Object} [popupStyle] - optional indications for the popup style
    */
   addFeatureQuery(idLayer, queryFields, popupStyle) {
     try {
@@ -2581,35 +2616,38 @@ export default class Map {
         this.map.getCanvas().style.cursor = "";
       });
       this.map.on("click", (e) => {
-        let features = this.map.queryRenderedFeatures(e.point);
-        if (features && features[0].source.includes(idLayer)) {
-          let coordinates = [e.lngLat.lng, e.lngLat.lat];
-          if (
-            queryFields !== undefined &&
-            queryFields.length > 0 &&
-            queryFields !== "all"
-          ) {
-            if (queryFields !== null) {
-              let text = "";
-              queryFields.forEach((prop) => {
-                let pr = features[0].properties[prop];
-                text = text + `<h4>${pr}</h4>`;
-              });
-              description = text;
-              this.addPopup(coordinates, description, popupStyle);
-            }
+        const features = this.map.queryRenderedFeatures(e.point);
+        const feature = Array.isArray(features) ? features[0] : null;
+        if (
+          feature &&
+          typeof feature.source === "string" &&
+          feature.source.includes(idLayer)
+        ) {
+          const coordinates = [e.lngLat.lng, e.lngLat.lat];
+          const properties =
+            feature.properties && typeof feature.properties === "object"
+              ? feature.properties
+              : {};
+          if (Array.isArray(queryFields) && queryFields.length > 0) {
+            let text = "";
+            queryFields.forEach((prop) => {
+              const pr = Object.prototype.hasOwnProperty.call(properties, prop)
+                ? properties[prop]
+                : "";
+              text += `<h4>${escapeHtml(pr)}</h4>`;
+            });
+            description = text;
+            this.addPopup(coordinates, description, popupStyle);
           } else {
             let text = "";
-            for (const key in features[0].properties) {
-              text +=
-                "<b>" + key + "</b>:" + features[0].properties[key] + "<br>";
+            for (const [key, value] of Object.entries(properties)) {
+              text += `<b>${escapeHtml(key)}</b>:${escapeHtml(value)}<br>`;
             }
             description = text;
             this.addPopup(coordinates, description, popupStyle);
           }
         }
       });
-      // });
     } catch (error) {
       console.error(`Error adding feature query: ${error.message}`);
     }
@@ -2695,58 +2733,45 @@ export default class Map {
   /**
    * Adds a popup to the map.
    * @function addPopup
-   * @param {Object} options - Options for the popup to add.
    * @param {LngLatLike} coord - Coordinates for placing the popup.
    * @param {string} text - HTML content for the popup.
-   * @param {string} popupStyle - css content for the popup style.
-   * @returns {Object} - Instance of the added popup.
+   * @param {Object} [popupStyle] - Optional popup header and image configuration.
+   * @param {string} [popupStyle.title] - Title text for the popup header.
+   * @param {string} [popupStyle.image] - Optional image URL displayed at the bottom of the popup.
+   * @returns {Object|null} - Instance of the added popup, or null on error.
    */
   addPopup(coord, text, popupStyle) {
     try {
-      if (popupStyle.image === undefined) {
-        let popup = new maplibregl.Popup()
-          .setLngLat(coord)
-          .setHTML(
-            `
+      const style =
+        popupStyle && typeof popupStyle === "object" ? popupStyle : {};
+      const titleHtml = escapeHtml(style.title);
+      const bodyHtml = text === undefined || text === null ? "" : String(text);
+      const safeImage = sanitizeImageUrl(style.image);
+      const imageHtml = safeImage
+        ? `<img style="  padding: 8px;  width: 50%;" src="${escapeHtml(safeImage)}" />`
+        : "";
+
+      const popup = new maplibregl.Popup()
+        .setLngLat(coord)
+        .setHTML(
+          `
         <div class="popupBody">
           <div class="popupTop">
-          ${popupStyle.title}
+          ${titleHtml}
           </div>
           <div class="popupBottom">
           <div class="popupBottomUp">
- ${text}
+          ${bodyHtml}
           </div>
           <div class="popupBottomDown">
+          ${imageHtml}
           </div>
           </div>
         </div>
       `
-          )
-          .addTo(this.map);
-        return popup;
-      } else {
-        let popup = new maplibregl.Popup()
-          .setLngLat(coord)
-          .setHTML(
-            `
-        <div class="popupBody">
-          <div class="popupTop">
-          ${popupStyle.title}
-          </div>
-          <div class="popupBottom">
-          <div class="popupBottomUp">
-          ${text}
-          </div>
-          <div class="popupBottomDown">
-             <img style="  padding: 8px;  width: 50%;" src=${popupStyle.image} />
-          </div>
-          </div>
-        </div>
-      `
-          )
-          .addTo(this.map);
-        return popup;
-      }
+        )
+        .addTo(this.map);
+      return popup;
     } catch (error) {
       console.error(`Error adding popup: ${error.message}`);
       return null;
