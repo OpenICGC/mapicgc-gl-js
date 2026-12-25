@@ -971,3 +971,262 @@ describe('_dealOrto3dStyle', () => {
     expect(() => instance._dealOrto3dStyle('topo')).not.toThrow();
   });
 });
+
+// ══════════════════════════════════════════════════════════════════════
+//  POPUPS AND FEATURE QUERY (XSS HARDENING & DEFENSIVE HANDLING)
+// ══════════════════════════════════════════════════════════════════════
+describe('addPopup', () => {
+  let instance;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    instance = await createMapInstance();
+  });
+
+  function parsePopupHtml(popup) {
+    const html = popup.setHTML.mock.calls[0][0];
+    const wrapper = document.createElement('div');
+    wrapper.innerHTML = html;
+    return { html, wrapper };
+  }
+
+  test('should create a popup cleanly when popupStyle is omitted', () => {
+    const popup = instance.addPopup([2.15, 41.38], 'Informació del punt');
+    expect(popup).not.toBeNull();
+    expect(popup.setLngLat).toHaveBeenCalledWith([2.15, 41.38]);
+    const { wrapper } = parsePopupHtml(popup);
+    expect(wrapper.querySelector('.popupTop').textContent.trim()).toBe('');
+    expect(wrapper.querySelector('.popupBottomUp').textContent.trim()).toBe('Informació del punt');
+    expect(wrapper.querySelector('img')).toBeNull();
+  });
+
+  test('should escape HTML in popupStyle.title to prevent DOM XSS', () => {
+    const payload = '<img src=x onerror="window.__xss=1"><script>alert(1)</script>';
+    const popup = instance.addPopup([2.15, 41.38], 'Detall', { title: payload });
+    expect(popup).not.toBeNull();
+    const { wrapper } = parsePopupHtml(popup);
+    expect(wrapper.querySelector('script')).toBeNull();
+    expect(wrapper.querySelector('img')).toBeNull();
+    expect(wrapper.querySelector('.popupTop').textContent.trim()).toBe(payload);
+  });
+
+  test('should quote and escape popupStyle.image to prevent attribute injection', () => {
+    const payload = 'https://example.com/logo.png" onerror="alert(1)';
+    const popup = instance.addPopup([2.15, 41.38], 'Detall', {
+      title: 'Títol',
+      image: payload,
+    });
+    expect(popup).not.toBeNull();
+    const { wrapper } = parsePopupHtml(popup);
+    const img = wrapper.querySelector('img');
+    expect(img).not.toBeNull();
+    expect(img.getAttribute('onerror')).toBeNull();
+    expect(img.getAttribute('src')).toBe(payload);
+  });
+
+  test('should prevent unquoted attribute breakout in popupStyle.image', () => {
+    const payload = 'logo.png onerror=alert(1)';
+    const popup = instance.addPopup([2.15, 41.38], 'Detall', {
+      title: 'Títol',
+      image: payload,
+    });
+    expect(popup).not.toBeNull();
+    const { wrapper } = parsePopupHtml(popup);
+    const img = wrapper.querySelector('img');
+    expect(img).not.toBeNull();
+    expect(img.getAttribute('onerror')).toBeNull();
+    expect(img.getAttribute('src')).toBe(payload);
+  });
+
+  test.each([
+    'javascript:alert(1)',
+    '  JaVaScRiPt:alert(1)',
+    'java\tscript:alert(1)',
+    'vbscript:msgbox(1)',
+    'data:text/html,<script>alert(1)</script>',
+  ])('should reject dangerous popupStyle.image protocol (%s)', (badUrl) => {
+    const popup = instance.addPopup([2.15, 41.38], 'Detall', {
+      title: 'Títol',
+      image: badUrl,
+    });
+    expect(popup).not.toBeNull();
+    const { wrapper } = parsePopupHtml(popup);
+    expect(wrapper.querySelector('img')).toBeNull();
+  });
+
+  test.each([
+    'https://eines.icgc.cat/recursos/logos/icgc_logo_color.png',
+    'http://example.com/logo.png?a=1&b=2',
+    '/assets/logo.png',
+    './logo.png',
+    'data:image/png;base64,iVBORw0KGgo=',
+  ])('should allow safe popupStyle.image URL (%s)', (safeUrl) => {
+    const popup = instance.addPopup([2.15, 41.38], 'Detall', {
+      title: 'Títol',
+      image: safeUrl,
+    });
+    expect(popup).not.toBeNull();
+    const { wrapper } = parsePopupHtml(popup);
+    const img = wrapper.querySelector('img');
+    expect(img).not.toBeNull();
+    expect(img.getAttribute('src')).toBe(safeUrl);
+  });
+});
+
+describe('addFeatureQuery', () => {
+  let instance;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    instance = await createMapInstance();
+  });
+
+  function getClickHandler() {
+    const clickCall = mockMapInstance.on.mock.calls.find(([event]) => event === 'click');
+    expect(clickCall).toBeDefined();
+    return clickCall[1];
+  }
+
+  test('should not throw when clicking on an area with no rendered features', () => {
+    mockMapInstance.queryRenderedFeatures.mockReturnValue([]);
+    instance.addFeatureQuery('RutesMontserrat', ['nom'], { title: 'Info' });
+    const clickHandler = getClickHandler();
+
+    expect(() =>
+      clickHandler({ point: { x: 10, y: 20 }, lngLat: { lng: 1.84, lat: 41.59 } })
+    ).not.toThrow();
+    expect(maplibregl.Popup).not.toHaveBeenCalled();
+  });
+
+  test('should escape malicious HTML in selected queryFields values', () => {
+    const xssPayload = '<img src=x onerror=alert(1)>';
+    mockMapInstance.queryRenderedFeatures.mockReturnValue([
+      {
+        source: 'RutesMontserrat',
+        properties: {
+          nom: xssPayload,
+          nota: 'A & B < 10',
+        },
+      },
+    ]);
+
+    instance.addFeatureQuery('RutesMontserrat', ['nom', 'nota'], { title: 'Ruta' });
+    const clickHandler = getClickHandler();
+    clickHandler({ point: { x: 10, y: 20 }, lngLat: { lng: 1.84, lat: 41.59 } });
+
+    expect(maplibregl.Popup).toHaveBeenCalledTimes(1);
+    const popup = maplibregl.Popup.mock.results[0].value;
+    const html = popup.setHTML.mock.calls[0][0];
+    const wrapper = document.createElement('div');
+    wrapper.innerHTML = html;
+
+    expect(wrapper.querySelector('img')).toBeNull();
+    expect(wrapper.querySelector('script')).toBeNull();
+    const headings = Array.from(wrapper.querySelectorAll('.popupBottomUp h4')).map((el) => el.textContent);
+    expect(headings).toEqual([xssPayload, 'A & B < 10']);
+  });
+
+  test('should escape malicious HTML in property keys and values when showing all fields', () => {
+    const badKey = '</b><svg onload=alert(1)><b>';
+    const badVal = '<script>alert(2)</script>';
+    mockMapInstance.queryRenderedFeatures.mockReturnValue([
+      {
+        source: 'RutesMontserrat',
+        properties: {
+          [badKey]: badVal,
+          cota: 0,
+        },
+      },
+    ]);
+
+    instance.addFeatureQuery('RutesMontserrat', [], { title: 'Tots els camps' });
+    const clickHandler = getClickHandler();
+    clickHandler({ point: { x: 10, y: 20 }, lngLat: { lng: 1.84, lat: 41.59 } });
+
+    expect(maplibregl.Popup).toHaveBeenCalledTimes(1);
+    const popup = maplibregl.Popup.mock.results[0].value;
+    const html = popup.setHTML.mock.calls[0][0];
+    const wrapper = document.createElement('div');
+    wrapper.innerHTML = html;
+
+    expect(wrapper.querySelector('svg')).toBeNull();
+    expect(wrapper.querySelector('script')).toBeNull();
+    const bolds = Array.from(wrapper.querySelectorAll('.popupBottomUp b')).map((el) => el.textContent);
+    expect(bolds).toEqual([badKey, 'cota']);
+    expect(wrapper.querySelector('.popupBottomUp').textContent).toContain(badVal);
+    expect(wrapper.querySelector('.popupBottomUp').textContent).toContain('cota:0');
+  });
+
+  test('should handle null queryFields and omitted popupStyle without crashing', () => {
+    mockMapInstance.queryRenderedFeatures.mockReturnValue([
+      {
+        source: 'RutesMontserrat',
+        properties: { nom: 'Sant Jeroni' },
+      },
+    ]);
+
+    instance.addFeatureQuery('RutesMontserrat', null);
+    const clickHandler = getClickHandler();
+
+    expect(() =>
+      clickHandler({ point: { x: 10, y: 20 }, lngLat: { lng: 1.84, lat: 41.59 } })
+    ).not.toThrow();
+
+    expect(maplibregl.Popup).toHaveBeenCalledTimes(1);
+    const popup = maplibregl.Popup.mock.results[0].value;
+    const html = popup.setHTML.mock.calls[0][0];
+    const wrapper = document.createElement('div');
+    wrapper.innerHTML = html;
+    expect(wrapper.querySelector('.popupBottomUp').textContent).toContain('Sant Jeroni');
+  });
+
+  test('should ignore inherited prototype properties in feature properties', () => {
+    const proto = { leaked: 'should-not-appear' };
+    const props = Object.create(proto);
+    props.nom = 'Montserrat';
+
+    mockMapInstance.queryRenderedFeatures.mockReturnValue([
+      {
+        source: 'RutesMontserrat',
+        properties: props,
+      },
+    ]);
+
+    instance.addFeatureQuery('RutesMontserrat', ['nom', 'toString', 'leaked'], { title: 'Info' });
+    const clickHandler = getClickHandler();
+    clickHandler({ point: { x: 10, y: 20 }, lngLat: { lng: 1.84, lat: 41.59 } });
+
+    const popup = maplibregl.Popup.mock.results[0].value;
+    const html = popup.setHTML.mock.calls[0][0];
+    const wrapper = document.createElement('div');
+    wrapper.innerHTML = html;
+    const headings = Array.from(wrapper.querySelectorAll('.popupBottomUp h4')).map((el) => el.textContent);
+    expect(headings).toEqual(['Montserrat', '', '']);
+  });
+
+  test('should ignore inherited prototype properties when showing all fields', () => {
+    const proto = { leaked: 'should-not-appear' };
+    const props = Object.create(proto);
+    props.nom = 'Montserrat';
+
+    mockMapInstance.queryRenderedFeatures.mockReturnValue([
+      {
+        source: 'RutesMontserrat',
+        properties: props,
+      },
+    ]);
+
+    instance.addFeatureQuery('RutesMontserrat', [], { title: 'Info' });
+    const clickHandler = getClickHandler();
+    clickHandler({ point: { x: 10, y: 20 }, lngLat: { lng: 1.84, lat: 41.59 } });
+
+    const popup = maplibregl.Popup.mock.results[0].value;
+    const html = popup.setHTML.mock.calls[0][0];
+    const wrapper = document.createElement('div');
+    wrapper.innerHTML = html;
+    const content = wrapper.querySelector('.popupBottomUp').textContent;
+    expect(content).toContain('nom:Montserrat');
+    expect(content).not.toContain('leaked');
+    expect(content).not.toContain('should-not-appear');
+  });
+});
